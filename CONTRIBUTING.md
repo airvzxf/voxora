@@ -101,14 +101,13 @@ for the full invariant and the additive-change exception.
 
 ### Tagging a release
 
-`git tag -s` produces an **annotated + signed** tag. voxora's git
-config sets `gpg.format = ssh` (per
-[`AGENTS.md` → Trusted Signers](AGENTS.md#trusted-signers)), so
-`-s` here means **SSH-signed with the maintainer's ED25519 key
-(`airvzxf@github`)** — not a PGP/GPG signature. `release.yml`'s
-`verify-tag-signature` job checks the SSH allow-list at
-`.github/trusted-signers`, not the GPG keyring, so a tag signed
-with any other key (PGP or SSH) aborts the release.
+`git tag -s` produces an **annotated + PGP-signed** tag
+(`gpg.format = openpgp`) using the maintainer's RSA PGP key
+(fingerprint `82DE44111B30F91F55BCEB1F414687A3CD7E65B9`).
+`release.yml`'s `verify-tag-signature` job checks the PGP allow-list at
+`.github/trusted-signers.asc` (fetched from `origin/main`), so unsigned
+tags, SSH-signed tags, or tags signed with any other key abort the
+release.
 
 ```bash
 # 1. Sync main
@@ -124,19 +123,19 @@ grep -E '^version\s*=\s*"X\.Y\.Z"' voxora-<name>/Cargo.toml
 # match the workspace-level X.Y.Z; verify by checking
 # `[workspace.package] version` in the root Cargo.toml.
 
-# 3. Tag with SSH signing (annotated + signed via -s + -m).
+# 3. Tag with PGP signing (annotated + signed via -s + -m).
 #    Tag the merge commit on `origin/main`, NOT a branch tip.
-git tag -s -m "release: voxora-<name> vX.Y.Z" \
+git -c gpg.format=openpgp tag -s -m "release: voxora-<name> vX.Y.Z" \
     voxora-<name>-vX.Y.Z "$(git rev-parse origin/main)"
 git push origin voxora-<name>-vX.Y.Z
 
 # 4. Verify the tag's commit equals origin/main
 [ "$(git rev-parse voxora-<name>-vX.Y.Z^{commit})" = "$(git rev-parse origin/main)" ] || { echo "ORPHAN TAG — abort"; exit 1; }
 
-# 5. Verify the signature matches a trusted signer (must print
-#    'Good "git" signature for airvzxf@github with ED25519 key
-#    SHA256:POu2Sr8ILb1IM05Vh1cGU3xivjx05QjWoWYhdLc6YHA').
+# 5. Verify the signature matches a trusted PGP signer (for CI parity,
+#    import .github/trusted-signers.asc into a clean temporary GNUPGHOME):
 git verify-tag voxora-<name>-vX.Y.Z
+GNUPGHOME=$(mktemp -d) sh -c 'gpg --import .github/trusted-signers.asc && git -c gpg.format=openpgp verify-tag --raw voxora-<name>-vX.Y.Z'
 ```
 
 Lightweight tags (`git tag NAME SHA` without `-a -s`) carry no
@@ -146,8 +145,8 @@ release workflow. They are forbidden.
 ### Workflow then runs
 
 `release.yml` triggers on the tag push, validates the tag shape,
-verifies the tag is reachable from `origin/main` and signed by a
-key in `.github/trusted-signers`, builds the workspace with
+verifies the tag is reachable from `origin/main` and PGP-signed by a
+key in `.github/trusted-signers.asc`, builds the workspace with
 `cargo build --workspace --release --locked`, generates an SBOM,
 and creates a GitHub Release page.
 
