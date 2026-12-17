@@ -19,8 +19,8 @@ name: Orchestrate Release
 #
 # Trust anchors preserved (defense in depth — same guarantees
 # enforced by `release.yml` for every dispatched child run):
-#   1. Tag SSH-signing — verified by `release.yml::verify-tag-signature`
-#      against `.github/trusted-signers` fetched from `origin/main`.
+#   1. Tag PGP-signing — verified by `release.yml::verify-tag-signature`
+#      against `.github/trusted-signers.asc` fetched from `origin/main`.
 #   2. Tag reachability from `origin/main` — verified by
 #      `release.yml::verify-tag-reachability`.
 #   3. Trusted Publishing allow-list from `origin/main` — same fetch

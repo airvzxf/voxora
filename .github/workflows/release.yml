@@ -181,16 +181,17 @@ jobs:
           } >&2
           exit 1
 
-  # Tag-signature guard: verifies that the tag was GPG-signed by a
+  # Tag-signature guard: verifies that the tag was PGP-signed by a
   # key listed in `.github/trusted-signers.asc` before any binary
   # is built or published. The allow-list is fetched from
   # `origin/main` (NOT the tagged tree) so revoking a key on main
   # takes effect on the next release — otherwise the trust anchor
   # is the same object being verified and revocation is
-  # structurally impossible. The reachability guard proves the tag
-  # points at a real commit; this guard proves a trusted signer
-  # cut the release. Defense in depth — the procedural rule still
-  # lives in AGENTS.md and CONTRIBUTING.md.
+  # structurally impossible. Only PGP signatures are accepted;
+  # unsigned and SSH-signed tags are rejected. The reachability
+  # guard proves the tag points at a real commit; this guard proves
+  # a trusted signer cut the release. Defense in depth — the
+  # procedural rule still lives in AGENTS.md and CONTRIBUTING.md.
   verify-tag-signature:
     name: 'Verify · tag is signed by a trusted signer'
     # Runs in parallel with verify-tag-reachability: only the tag
@@ -210,100 +211,45 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Fetch allow-lists from origin/main
+      - name: Verify tag signature
         # The trust anchor lives on `main`, not on the tagged tree
-        # the workflow is verifying. Reading it from the tagged
-        # tree makes key revocation ineffective: a compromised key
-        # could re-cut a tag pointing at an old commit whose tree
-        # still lists that key, and verification would pass.
-        # Pinning to a fixed ref (origin/main) closes that gap.
+        # the workflow is verifying, so revoking a key on main takes
+        # effect on the next release.
+        env:
+          TAG: ${{ needs.validate-tag-input.outputs.tag }}
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin main
           mkdir -p "$RUNNER_TEMP/trusted"
-
-          # PGP backend: ASCII-armored public key block.
-          # voxora's current signing config uses SSH
-          # (`gpg.format = ssh` + `airvzxf@github` ED25519), so the
-          # `.asc` file is forward-compatibility for a future PGP
-          # migration. It is fetched only if present.
-          if git show "origin/main:.github/trusted-signers.asc" \
-              > "$RUNNER_TEMP/trusted/allowed_signers.asc" 2>/dev/null; then
-            echo "GPG allow-list fetched from origin/main"
-          else
-            echo "GPG allow-list absent on origin/main (acceptable; SSH-only signers)"
-            rm -f "$RUNNER_TEMP/trusted/allowed_signers.asc"
-          fi
-
-          # SSH backend: `git verify-tag` consults
-          # `gpg.ssh.allowedsignersfile` for SSH-signed tags.
-          # voxora currently uses this path.
-          if ! git show "origin/main:.github/trusted-signers" \
-              > "$RUNNER_TEMP/trusted/allowed_signers"; then
-            echo "ERROR: .github/trusted-signers missing on origin/main" >&2
+          git show "origin/main:.github/trusted-signers.asc" > "$RUNNER_TEMP/trusted/keys.asc" \
+            || { echo "ERROR: .github/trusted-signers.asc is missing on origin/main" >&2; exit 1; }
+          test -s "$RUNNER_TEMP/trusted/keys.asc" \
+            || { echo "ERROR: .github/trusted-signers.asc is empty on origin/main" >&2; exit 1; }
+          tag_obj="$(git cat-file tag "$TAG" 2>/dev/null || true)"
+          if ! grep -qx -- '-----BEGIN PGP SIGNATURE-----' <<< "$tag_obj"; then
+            echo "ERROR: ${TAG} has no PGP signature; unsigned and SSH-signed tags are not accepted" >&2
             exit 1
           fi
-          test -s "$RUNNER_TEMP/trusted/allowed_signers" \
-            || { echo "ERROR: .github/trusted-signers is empty on origin/main"; exit 1; }
-          echo "SSH allow-list fetched from origin/main"
-
-      - name: Configure git for SSH + GPG signature verification
-        # voxora's `gpg.format = ssh` produces SSH signatures (the
-        # block above `BEGIN PGP SIGNATURE` is the older PGP form).
-        # `git verify-tag` auto-detects which backend the tag used,
-        # so this config handles both formats without conditional
-        # logic in the verification step.
-        run: |
-          set -euo pipefail
-          git config gpg.format ssh
-          git config gpg.ssh.allowedsignersfile "$RUNNER_TEMP/trusted/allowed_signers"
-
-      - name: Import GPG allow-list if the tag is PGP-signed
-        # PGP keys are imported only when the tag being verified
-        # actually has a `BEGIN PGP SIGNATURE` block (i.e. a future
-        # PGP-signed tag). For SSH-signed tags (voxora's current
-        # state) the runner never imports the GPG keyring, keeping
-        # the documented key-removal path intact.
-        env:
-          TAG: ${{ needs.validate-tag-input.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if git cat-file tag "$TAG" | grep -q 'BEGIN PGP SIGNATURE'; then
-            test -f "$RUNNER_TEMP/trusted/allowed_signers.asc" \
-              || { echo "ERROR: tag is PGP-signed but .github/trusted-signers.asc is missing on origin/main"; exit 1; }
-            gpg --batch --import "$RUNNER_TEMP/trusted/allowed_signers.asc"
-          else
-            echo "Tag uses SSH signature — GPG keyring not required"
-          fi
-
-      - name: Verify tag signature
-        env:
-          TAG: ${{ needs.validate-tag-input.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if git verify-tag "${TAG}"; then
-            echo "✓ ${TAG} is signed by a key in .github/trusted-signers (fetched from origin/main)"
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --quiet --import "$RUNNER_TEMP/trusted/keys.asc"
+          gpg --batch --with-colons --list-keys \
+            | awk -F: '$1=="pub"{w=1;next} $1=="fpr"&&w{print $10;w=0}' > "$RUNNER_TEMP/trusted/fingerprints"
+          status=0
+          git -c gpg.format=openpgp verify-tag --raw "$TAG" 2> "$RUNNER_TEMP/trusted/status" || status=$?
+          signer="$(awk '$1=="[GNUPG:]" && $2=="VALIDSIG" {print $NF}' "$RUNNER_TEMP/trusted/status")"
+          if [ "$status" -eq 0 ] \
+            && grep -q '^\[GNUPG:\] GOODSIG ' "$RUNNER_TEMP/trusted/status" \
+            && [ -n "$signer" ] \
+            && grep -qxF "$signer" "$RUNNER_TEMP/trusted/fingerprints"; then
+            echo "✓ ${TAG} is signed by ${signer}, listed in .github/trusted-signers.asc"
             exit 0
           fi
           {
-            echo "ERROR: tag ${TAG} is NOT signed by a key in"
-            echo ".github/trusted-signers (fetched from origin/main)."
-            echo ""
-            echo "Signer info for diagnosis:"
-            git cat-file tag "${TAG}" \
-              | grep -E '^(tagger|-----BEGIN|-----END)' \
-              | head -10 >&2 || true
-            echo ""
-            echo "Either the tag is unsigned, or it was signed by a key"
-            echo "not on the allow-list."
-            echo ""
-            echo "Fix (re-tag with the maintainer's signing key):"
-            echo "  git tag -d ${TAG}"
-            echo "  git push origin :refs/tags/${TAG}"
-            echo "  git tag -s ${TAG} -m 'release: ${TAG#voxora-*-v}'"
-            echo "  git push origin ${TAG}"
-            echo ""
-            echo "See .github/trusted-signers."
+            echo "ERROR: ${TAG} is not signed by a PGP key in .github/trusted-signers.asc (origin/main). Signer: ${signer:-none}"
+            git cat-file tag "$TAG" | grep -E '^(tagger|-----BEGIN)' || true
+            echo "Fix: git tag -d ${TAG} && git push origin :refs/tags/${TAG}"
+            echo "     git tag -s ${TAG} -m 'release: ${TAG#voxora-*-v}' <commit on main> && git push origin ${TAG}"
           } >&2
           exit 1
 
