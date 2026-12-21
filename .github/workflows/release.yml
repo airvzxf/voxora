@@ -548,7 +548,7 @@ jobs:
           # `v0.3.1` ends up interleaved with the v0.4.0 batch.
           RELEASE_NAME: v${{ needs.validate-tag-input.outputs.version }} - ${{ needs.validate-tag-input.outputs.crate_name }}
           SUGGESTION: ${{ needs.cargo-publish-suggestion.outputs.suggestion }}
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ env.TAG_NAME }}
           name: ${{ env.RELEASE_NAME }}
